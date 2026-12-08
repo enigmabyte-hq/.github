@@ -1,0 +1,72 @@
+# Mutation testing shared by the enigmabyte-hq crates: changes the code one small piece at a time
+# and expects a test to fail each time, so a check can't be weakened without the suite noticing.
+#
+# Call it from a crate's own mutants.yml, which keeps `on: workflow_dispatch` so it only runs when
+# started by hand, pinned to a full commit SHA of this repository:
+#
+#     on:
+#         workflow_dispatch:
+#     permissions:
+#         contents: read
+#     jobs:
+#         mutants:
+#             uses: enigmabyte-hq/.github/.github/workflows/rust-crate-mutants.yml@<sha> # main
+#             with:
+#                 rust-version: '1.100.1'
+#
+# It installs a third-party tool, so keep it out of release workflows; a release can check that a
+# run of the crate's mutants.yml passed on the commit being released.
+name: Rust crate mutation testing
+
+on:
+    workflow_call:
+        inputs:
+            rust-version:
+                description: Exact Rust toolchain, kept in step with the crate's ci.yml.
+                required: true
+                type: string
+            cargo-mutants-version:
+                description: Exact cargo-mutants version, built from its own lockfile.
+                required: false
+                type: string
+                default: '27.1.0'
+            jobs:
+                description: Parallel builds. Four ran the runner out of disk on email-code-for-laravel.
+                required: false
+                type: number
+                default: 2
+
+permissions:
+    contents: read
+
+env:
+    CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: 0
+    # Each parallel build keeps its own target directory. Without debug info they are much smaller
+    # and link faster, and the tests behave the same.
+    CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+    mutants:
+        runs-on: ubuntu-26.04
+        timeout-minutes: 90
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Rust toolchain (exact version, via the runner's rustup)
+              run: |
+                  rustup toolchain install "$RUST_VERSION" --profile minimal
+                  rustup default "$RUST_VERSION"
+              env:
+                  RUST_VERSION: ${{ inputs.rust-version }}
+            - name: cargo-mutants (exact version, built from its own lockfile)
+              run: cargo install --locked --version "$CARGO_MUTANTS_VERSION" cargo-mutants
+              env:
+                  CARGO_MUTANTS_VERSION: ${{ inputs.cargo-mutants-version }}
+            - run: cargo mutants --no-shuffle -j "$JOBS"
+              env:
+                  JOBS: ${{ inputs.jobs }}
+            - name: Show what survived
+              if: failure()
+              run: cat mutants.out/missed.txt mutants.out/timeout.txt
