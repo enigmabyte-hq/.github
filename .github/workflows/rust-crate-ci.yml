@@ -1,0 +1,129 @@
+# CI shared by the enigmabyte-hq Laravel for Rust crates: lint, docs, the test suite once per
+# supported database, and a build on the oldest supported Rust. Call it from a crate's ci.yml,
+# pinned to a full commit SHA of this repository:
+#
+#     jobs:
+#         ci:
+#             uses: enigmabyte-hq/.github/.github/workflows/rust-crate-ci.yml@<sha> # main
+#             with:
+#                 rust-version: '1.100.1'
+#                 msrv: '1.99.0'
+#
+# Every action is pinned to a full commit SHA; the tag in the comment is for people and Dependabot.
+# No job uses a cache, and no job has a secret or a writable token, so a pull request from anyone
+# can run this safely. The caller keeps its own triggers, permissions and concurrency.
+name: Rust crate CI
+
+on:
+    workflow_call:
+        inputs:
+            rust-version:
+                description: Exact Rust toolchain for lint and tests, kept in step with the crate's release.yml.
+                required: true
+                type: string
+            msrv:
+                description: Oldest supported Rust, kept in step with rust-version in the crate's Cargo.toml.
+                required: true
+                type: string
+
+permissions:
+    contents: read
+
+env:
+    CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: 0
+
+jobs:
+    lint:
+        runs-on: ubuntu-26.04
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Rust toolchain (exact version, via the runner's rustup)
+              run: |
+                  rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+                  rustup default "$RUST_VERSION"
+              env:
+                  RUST_VERSION: ${{ inputs.rust-version }}
+            - run: cargo fmt --check
+            - run: cargo clippy --locked --all-targets -- -D warnings
+            - name: Docs build without warnings
+              # A package has no database driver of its own, so the docs borrow one to compile.
+              run: cargo doc --locked --no-deps --features laravel-rust/database-sqlite
+              env:
+                  RUSTDOCFLAGS: -D warnings
+
+    # The whole suite, with its model-based and property-based tests, once per supported database.
+    # The same random steps must give the same answers on all four.
+    test:
+        name: test (${{ matrix.database }})
+        runs-on: ubuntu-26.04
+        timeout-minutes: 30
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - database: sqlite
+                    - database: postgresql
+                      image: postgres:19-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+                      port: 5432
+                      health: pg_isready -U postgres
+                      url: postgres://postgres:password@127.0.0.1:5432/crate_test
+                    - database: mysql
+                      image: mysql:9.7@sha256:b0007ee20ed1ad58819dda860ec0c5959bb649f2bcfaf5f772ba568a7b950afb
+                      port: 3306
+                      health: mysqladmin ping -h 127.0.0.1 -ppassword
+                      url: mysql://root:password@127.0.0.1:3306/crate_test
+                    - database: mariadb
+                      image: mariadb:12.3@sha256:627879448e584e4483ca080e2278c504e222324a745185b4e313a4e9a5ae3bba
+                      port: 3306
+                      health: healthcheck.sh --connect --innodb_initialized
+                      url: mariadb://root:password@127.0.0.1:3306/crate_test
+        services:
+            database:
+                # An empty image means no service, which is what the SQLite run wants.
+                image: ${{ matrix.image }}
+                env:
+                    POSTGRES_PASSWORD: password
+                    POSTGRES_DB: crate_test
+                    MYSQL_ROOT_PASSWORD: password
+                    MYSQL_DATABASE: crate_test
+                    MARIADB_ROOT_PASSWORD: password
+                    MARIADB_DATABASE: crate_test
+                ports: ['${{ matrix.port || 5432 }}:${{ matrix.port || 5432 }}']
+                options: >-
+                    --health-cmd "${{ matrix.health }}" --health-interval 5s
+                    --health-timeout 5s --health-retries 30
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Rust toolchain (exact version, via the runner's rustup)
+              run: |
+                  rustup toolchain install "$RUST_VERSION" --profile minimal
+                  rustup default "$RUST_VERSION"
+              env:
+                  RUST_VERSION: ${{ inputs.rust-version }}
+            - name: Test on ${{ matrix.database }}
+              run: |
+                  [ -n "$DATABASE_URL" ] || unset DATABASE_URL
+                  cargo test --locked
+              env:
+                  DATABASE_URL: ${{ matrix.url }}
+
+    msrv:
+        runs-on: ubuntu-26.04
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Oldest supported Rust
+              run: |
+                  rustup toolchain install "$MSRV" --profile minimal
+                  rustup default "$MSRV"
+              env:
+                  MSRV: ${{ inputs.msrv }}
+            - run: cargo check --locked --all-targets

@@ -1,0 +1,6 @@
+# Keeps the pinned action commits in the shared workflows current, through pull requests.
+version: 2
+updates:
+    - package-ecosystem: github-actions
+      directory: /
+      schedule: { interval: weekly }
