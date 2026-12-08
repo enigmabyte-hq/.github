@@ -2,11 +2,6 @@
 
 Shared settings for the [enigmabyte-hq](https://github.com/enigmabyte-hq) repositories.
 
-## Security policy
-
-[`SECURITY.md`](SECURITY.md) is the security policy for every public enigmabyte-hq repository that has
-none of its own. GitHub shows it on each repository's Security tab.
-
 ## Workflows
 
 - [`rust-crate-ci.yml`](.github/workflows/rust-crate-ci.yml) — CI for the Laravel for Rust crates:
