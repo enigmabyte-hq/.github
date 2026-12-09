@@ -1,0 +1,70 @@
+# Contributor License Agreement check shared by the enigmabyte-hq repositories, using CLA Assistant
+# Lite. On a contributor's first pull request it comments with a link to the CLA and asks them to
+# sign by replying with the sign phrase below. Their signature is saved as JSON on the calling
+# repository's `cla-signatures` branch, and the check stays red until every commit author has
+# signed. Comment `recheck` to run it again.
+#
+# Call it from the repository's own cla.yml, pinned to a full commit SHA of this repository:
+#
+#     on:
+#         issue_comment:
+#             types: [created]
+#         pull_request_target:
+#             types: [opened, closed, synchronize]
+#     permissions: {}
+#     jobs:
+#         cla:
+#             permissions:
+#                 actions: write
+#                 contents: write # commits signatures to the cla-signatures branch
+#                 pull-requests: write
+#                 statuses: write
+#             uses: enigmabyte-hq/.github/.github/workflows/cla.yml@<sha> # main
+#             with:
+#                 document-url: https://github.com/enigmabyte-hq/<repo>/blob/main/CLA.md
+#
+# Create the `cla-signatures` branch in the calling repository first. It runs on
+# pull_request_target so it can comment on pull requests from forks; it never checks out or runs
+# their code.
+name: CLA
+
+on:
+    workflow_call:
+        inputs:
+            document-url:
+                description: Full URL of the CLA that contributors sign.
+                required: true
+                type: string
+            allowlist:
+                description: Comma-separated accounts that don't need to sign (wildcards allowed).
+                required: false
+                type: string
+                default: 'blakedeckard,*[bot]'
+
+jobs:
+    cla:
+        # Only pull request events, and comments on pull requests that sign or ask for a recheck.
+        if: >-
+            github.event_name == 'pull_request_target' ||
+            (github.event.issue.pull_request &&
+            (github.event.comment.body == 'recheck' ||
+            github.event.comment.body == 'I have read the CLA and I hereby sign it.'))
+        runs-on: ubuntu-26.04
+        steps:
+            - uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+              with:
+                  path-to-document: ${{ inputs.document-url }}
+                  path-to-signatures: signatures/cla.json
+                  branch: cla-signatures
+                  allowlist: ${{ inputs.allowlist }}
+                  custom-pr-sign-comment: I have read the CLA and I hereby sign it.
+                  custom-notsigned-prcomment: >-
+                      Thank you for your contribution! Before we can merge it, please read our
+                      [Contributor License Agreement](${{ inputs.document-url }}) (the Apache
+                      Individual CLA with Enigma Byte LLC in place of the Foundation) and sign it
+                      by replying with the comment below. You only need to sign once.
+                  custom-allsigned-prcomment: All contributors have signed the CLA. Thank you!
+                  signed-commit-message: 'CLA signed by $contributorName in $owner/$repo#$pullRequestNo'
+                  create-file-commit-message: Start the CLA signature list
