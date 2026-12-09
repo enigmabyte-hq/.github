@@ -5,6 +5,12 @@ More at [enigmabyte.dev](https://enigmabyte.dev).
 
 ## Open source
 
+### Apps
+
+| Project | What it does | License |
+| --- | --- | --- |
+| [LiquidSRS](https://github.com/enigmabyte-hq/LiquidSRS-Core) | A spaced-repetition server you use from your AI assistant over MCP, with FSRS scheduling. Run it yourself. | AGPL-3.0 |
+
 ### For Laravel for Rust
 
 Packages for [Laravel for Rust](https://laravel.com/rust) (the `laravel-rust` crate).
