@@ -13,6 +13,7 @@
 #             uses: enigmabyte-hq/.github/.github/workflows/rust-crate-mutants.yml@<sha> # main
 #             with:
 #                 rust-version: '1.100.1'
+#                 shards: 4 # optional: split a slow run across runners
 #
 # It installs a third-party tool, so keep it out of release workflows; a release can check that a
 # run of the crate's mutants.yml passed on the commit being released.
@@ -35,6 +36,11 @@ on:
                 required: false
                 type: number
                 default: 2
+            shards:
+                description: Runners to split the mutants across, each testing every Nth one.
+                required: false
+                type: number
+                default: 1
 
 permissions:
     contents: read
@@ -47,9 +53,26 @@ env:
     CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
+    shards:
+        runs-on: ubuntu-26.04
+        timeout-minutes: 5
+        outputs:
+            list: ${{ steps.list.outputs.list }}
+        steps:
+            - id: list
+              run: echo "list=$(jq -nc --argjson n "$SHARDS" '[range($n)]')" >> "$GITHUB_OUTPUT"
+              env:
+                  SHARDS: ${{ inputs.shards }}
+
     mutants:
+        needs: shards
+        name: mutants (shard ${{ matrix.shard }})
         runs-on: ubuntu-26.04
         timeout-minutes: 90
+        strategy:
+            fail-fast: false
+            matrix:
+                shard: ${{ fromJSON(needs.shards.outputs.list) }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -64,9 +87,11 @@ jobs:
               run: cargo install --locked --version "$CARGO_MUTANTS_VERSION" cargo-mutants
               env:
                   CARGO_MUTANTS_VERSION: ${{ inputs.cargo-mutants-version }}
-            - run: cargo mutants --no-shuffle -j "$JOBS"
+            - run: cargo mutants --no-shuffle -j "$JOBS" --shard "$SHARD/$SHARDS"
               env:
                   JOBS: ${{ inputs.jobs }}
+                  SHARD: ${{ matrix.shard }}
+                  SHARDS: ${{ inputs.shards }}
             - name: Show what survived
               if: failure()
               run: cat mutants.out/missed.txt mutants.out/timeout.txt
