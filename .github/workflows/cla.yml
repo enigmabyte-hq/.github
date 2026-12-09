@@ -1,8 +1,11 @@
-# Contributor License Agreement check shared by the enigmabyte-hq repositories, using CLA Assistant
-# Lite. On a contributor's first pull request it comments with a link to the CLA and asks them to
-# sign by replying with the sign phrase below. Their signature is saved as JSON on the calling
-# repository's `cla-signatures` branch, and the check stays red until every commit author has
-# signed. Comment `recheck` to run it again.
+# Contributor License Agreement check shared by the enigmabyte-hq repositories. It uses only
+# GitHub's own actions/github-script: no third-party code runs with write access.
+#
+# On a pull request it lists the commit authors who haven't signed, comments once asking them to
+# read the CLA and reply with the sign phrase, and sets a `cla` commit status that stays failing
+# until everyone has signed. A reply with the exact phrase records the signature in
+# `signatures.json` on the calling repository's `cla-signatures` branch. Comment `recheck` to run
+# the check again.
 #
 # Call it from the repository's own cla.yml, pinned to a full commit SHA of this repository:
 #
@@ -10,12 +13,11 @@
 #         issue_comment:
 #             types: [created]
 #         pull_request_target:
-#             types: [opened, closed, synchronize]
+#             types: [opened, reopened, synchronize]
 #     permissions: {}
 #     jobs:
 #         cla:
 #             permissions:
-#                 actions: write
 #                 contents: write # commits signatures to the cla-signatures branch
 #                 pull-requests: write
 #                 statuses: write
@@ -23,9 +25,10 @@
 #             with:
 #                 document-url: https://github.com/enigmabyte-hq/<repo>/blob/main/CLA.md
 #
-# Create the `cla-signatures` branch in the calling repository first. It runs on
-# pull_request_target so it can comment on pull requests from forks; it never checks out or runs
-# their code.
+# Create the `cla-signatures` branch in the calling repository first, and require the `cla`
+# status on main. It runs on pull_request_target so it can comment on pull requests from forks;
+# it never checks out or runs their code, and it reads a comment only to compare it with the
+# sign phrase.
 name: CLA
 
 on:
@@ -36,35 +39,107 @@ on:
                 required: true
                 type: string
             allowlist:
-                description: Comma-separated accounts that don't need to sign (wildcards allowed).
+                description: Comma-separated logins that don't need to sign. Bots (`[bot]`) never do.
                 required: false
                 type: string
-                default: 'blakedeckard,*[bot]'
+                default: blakedeckard
 
 jobs:
-    cla:
-        # Only pull request events, and comments on pull requests that sign or ask for a recheck.
+    check:
         if: >-
             github.event_name == 'pull_request_target' ||
             (github.event.issue.pull_request &&
             (github.event.comment.body == 'recheck' ||
             github.event.comment.body == 'I have read the CLA and I hereby sign it.'))
         runs-on: ubuntu-26.04
+        concurrency:
+            group: cla-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
         steps:
-            - uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
+            - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
               env:
-                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  DOCUMENT_URL: ${{ inputs.document-url }}
+                  ALLOWLIST: ${{ inputs.allowlist }}
               with:
-                  path-to-document: ${{ inputs.document-url }}
-                  path-to-signatures: signatures/cla.json
-                  branch: cla-signatures
-                  allowlist: ${{ inputs.allowlist }}
-                  custom-pr-sign-comment: I have read the CLA and I hereby sign it.
-                  custom-notsigned-prcomment: >-
-                      Thank you for your contribution! Before we can merge it, please read our
-                      [Contributor License Agreement](${{ inputs.document-url }}) (the Apache
-                      Individual CLA with Enigma Byte LLC in place of the Foundation) and sign it
-                      by replying with the comment below. You only need to sign once.
-                  custom-allsigned-prcomment: All contributors have signed the CLA. Thank you!
-                  signed-commit-message: 'CLA signed by $contributorName in $owner/$repo#$pullRequestNo'
-                  create-file-commit-message: Start the CLA signature list
+                  script: |
+                      const PHRASE = 'I have read the CLA and I hereby sign it.';
+                      const BRANCH = 'cla-signatures';
+                      const FILE = 'signatures.json';
+                      const MARKER = '<!-- enigmabyte-cla -->';
+                      const { owner, repo } = context.repo;
+                      const number = context.payload.pull_request?.number ?? context.payload.issue.number;
+                      const allowed = new Set(process.env.ALLOWLIST.split(',').map((login) => login.trim().toLowerCase()).filter(Boolean));
+
+                      async function load() {
+                          try {
+                              const { data } = await github.rest.repos.getContent({ owner, repo, path: FILE, ref: BRANCH });
+                              return { signatures: JSON.parse(Buffer.from(data.content, 'base64').toString()), sha: data.sha };
+                          } catch (error) {
+                              if (error.status === 404) return { signatures: [], sha: undefined };
+                              throw error;
+                          }
+                      }
+
+                      const pr = (await github.rest.pulls.get({ owner, repo, pull_number: number })).data;
+                      const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: number, per_page: 100 });
+
+                      const authors = new Map();
+                      const unlinked = new Set();
+                      for (const commit of commits) {
+                          if (commit.author) authors.set(commit.author.id, commit.author.login);
+                          else unlinked.add(commit.sha.slice(0, 7));
+                      }
+                      const needed = [...authors].filter(([, login]) => !login.endsWith('[bot]') && !allowed.has(login.toLowerCase()));
+
+                      const comment = context.payload.comment;
+                      if (comment && comment.body === PHRASE && needed.some(([id]) => id === comment.user.id)) {
+                          for (let attempt = 0; attempt < 5; attempt++) {
+                              const { signatures, sha } = await load();
+                              if (signatures.some((signature) => signature.id === comment.user.id)) break;
+                              signatures.push({
+                                  login: comment.user.login,
+                                  id: comment.user.id,
+                                  signed_at: comment.created_at,
+                                  comment: comment.html_url,
+                                  document: process.env.DOCUMENT_URL,
+                              });
+                              try {
+                                  await github.rest.repos.createOrUpdateFileContents({
+                                      owner, repo, path: FILE, branch: BRANCH, sha,
+                                      message: `CLA signed by @${comment.user.login} in #${number}`,
+                                      content: Buffer.from(JSON.stringify(signatures, null, 2) + '\n').toString('base64'),
+                                  });
+                                  break;
+                              } catch (error) {
+                                  if (error.status !== 409 || attempt === 4) throw error;
+                              }
+                          }
+                      }
+
+                      const { signatures } = await load();
+                      const signed = new Set(signatures.map((signature) => signature.id));
+                      const missing = needed.filter(([id]) => !signed.has(id)).map(([, login]) => login);
+                      const ok = missing.length === 0 && unlinked.size === 0;
+
+                      await github.rest.repos.createCommitStatus({
+                          owner, repo, sha: pr.head.sha, context: 'cla',
+                          state: ok ? 'success' : 'failure',
+                          description: ok ? 'Every author has signed the CLA.' : 'Waiting for CLA signatures.',
+                          target_url: process.env.DOCUMENT_URL,
+                      });
+
+                      const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 });
+                      const ours = comments.find((existing) => existing.user.type === 'Bot' && existing.body.includes(MARKER));
+                      let body;
+                      if (ok) {
+                          if (!ours) return;
+                          body = `${MARKER}\nEveryone has signed the [CLA](${process.env.DOCUMENT_URL}). Thank you!`;
+                      } else {
+                          const lines = missing.map((login) => `- [ ] @${login}`);
+                          for (const sha of unlinked) lines.push(`- [ ] The author of ${sha}: its email isn't linked to a GitHub account. Add the email to your account, or amend the commit.`);
+                          body = `${MARKER}\nThank you for your contribution! Before we can merge it, everyone who wrote a commit here needs to sign our [Contributor License Agreement](${process.env.DOCUMENT_URL}) once. It is the Apache Individual CLA with Enigma Byte LLC in place of the Foundation.\n\nTo sign, read it and reply with this exact comment:\n\n\`\`\`\n${PHRASE}\n\`\`\`\n\nStill to sign:\n\n${lines.join('\n')}\n\nComment \`recheck\` to run this check again.`;
+                      }
+                      if (ours) {
+                          if (ours.body !== body) await github.rest.issues.updateComment({ owner, repo, comment_id: ours.id, body });
+                      } else {
+                          await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+                      }
