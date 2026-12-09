@@ -18,6 +18,7 @@ Packages for [Laravel for Rust](https://laravel.com/rust) (the `laravel-rust` cr
 | Crate | What it does | License |
 | --- | --- | --- |
 | [email-code-for-laravel](https://github.com/enigmabyte-hq/email-code-for-laravel) | Passwordless sign-in by emailed one-time code or magic link. On [crates.io](https://crates.io/crates/email-code-for-laravel). | MIT or Apache-2.0 |
+| [revenuecat-for-laravel](https://github.com/enigmabyte-hq/revenuecat-for-laravel) | RevenueCat webhooks and entitlements, so a Rust backend knows what each user of your native mobile apps has paid for. Not affiliated with RevenueCat. | MIT or Apache-2.0 |
 
 Licenses and testing differ by project. Each repository's README says what it
 is licensed under and what it is tested against.
