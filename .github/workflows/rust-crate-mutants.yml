@@ -14,9 +14,11 @@
 #             with:
 #                 rust-version: '1.100.1'
 #                 shards: 4 # optional: split a slow run across runners
+#                 databases: '["postgresql"]' # optional: every database by default
 #
-# It installs a third-party tool, so keep it out of release workflows; a release can check that a
-# run of the crate's mutants.yml passed on the commit being released.
+# Each database gets its own set of shards, since a mutant can survive on one database and not on
+# another. It installs a third-party tool, so keep it out of release workflows; a release can check
+# that a run of the crate's mutants.yml passed on the commit being released.
 name: Rust crate mutation testing
 
 on:
@@ -31,22 +33,34 @@ on:
                 required: false
                 type: string
                 default: '27.1.0'
+            databases:
+                description: JSON list of the databases to run the suite on, from sqlite, postgresql, mysql and mariadb.
+                required: false
+                type: string
+                default: '["sqlite", "postgresql", "mysql", "mariadb"]'
             jobs:
-                description: Parallel builds. Four ran the runner out of disk on email-code-for-laravel.
+                description: Parallel builds on SQLite. Four ran the runner out of disk on email-code-for-laravel. A database server is shared by the whole suite, so runs on one take a single build at a time.
                 required: false
                 type: number
                 default: 2
             shards:
-                description: Runners to split the mutants across, each testing every Nth one, so slow files spread out.
+                description: Runners to split each database's mutants across, each testing every Nth one, so slow files spread out.
                 required: false
                 type: number
                 default: 1
+            timeout-minutes:
+                description: Time limit for each shard.
+                required: false
+                type: number
+                default: 90
 
 permissions:
     contents: read
 
 env:
     CARGO_TERM_COLOR: always
+    # Keep builds in the checkout even where a crate's .cargo/config.toml puts them elsewhere.
+    CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
     # Each parallel build keeps its own target directory. Without debug info they are much smaller
     # and link faster, and the tests behave the same.
     CARGO_PROFILE_DEV_DEBUG: 0
@@ -56,26 +70,75 @@ jobs:
         runs-on: ubuntu-26.04
         timeout-minutes: 5
         outputs:
-            list: ${{ steps.list.outputs.list }}
+            matrix: ${{ steps.matrix.outputs.matrix }}
         steps:
-            - id: list
-              run: echo "list=$(jq -nc --argjson n "$SHARDS" '[range($n)]')" >> "$GITHUB_OUTPUT"
+            - id: matrix
+              run: |
+                  matrix=$(jq -nc --argjson databases "$DATABASES" --argjson shards "$SHARDS" '
+                      {
+                          sqlite: {},
+                          postgresql: {
+                              image: "postgres:19-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e",
+                              port: 5432,
+                              health: "pg_isready -U postgres",
+                              url: "postgres://postgres:password@127.0.0.1:5432/crate_test"
+                          },
+                          mysql: {
+                              image: "mysql:9.7@sha256:b0007ee20ed1ad58819dda860ec0c5959bb649f2bcfaf5f772ba568a7b950afb",
+                              port: 3306,
+                              health: "mysqladmin ping -h 127.0.0.1 -ppassword",
+                              url: "mysql://root:password@127.0.0.1:3306/crate_test"
+                          },
+                          mariadb: {
+                              image: "mariadb:12.3@sha256:627879448e584e4483ca080e2278c504e222324a745185b4e313a4e9a5ae3bba",
+                              port: 3306,
+                              health: "healthcheck.sh --connect --innodb_initialized",
+                              url: "mariadb://root:password@127.0.0.1:3306/crate_test"
+                          }
+                      } as $services
+                      | {include: [$databases[] as $database | range($shards) as $shard
+                          | ($services[$database] // error("unknown database \($database)"))
+                          + {database: $database, shard: $shard}]}')
+                  echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
               env:
+                  DATABASES: ${{ inputs.databases }}
                   SHARDS: ${{ inputs.shards }}
 
     mutants:
         needs: shards
-        name: mutants (shard ${{ matrix.shard }})
+        name: mutants (${{ matrix.database }}, shard ${{ matrix.shard }})
         runs-on: ubuntu-26.04
-        timeout-minutes: 90
+        timeout-minutes: ${{ inputs.timeout-minutes }}
         strategy:
             fail-fast: false
-            matrix:
-                shard: ${{ fromJSON(needs.shards.outputs.list) }}
+            matrix: ${{ fromJSON(needs.shards.outputs.matrix) }}
+        services:
+            database:
+                # An empty image means no service, which is what the SQLite run wants.
+                image: ${{ matrix.image }}
+                env:
+                    POSTGRES_PASSWORD: password
+                    POSTGRES_DB: crate_test
+                    MYSQL_ROOT_PASSWORD: password
+                    MYSQL_DATABASE: crate_test
+                    MARIADB_ROOT_PASSWORD: password
+                    MARIADB_DATABASE: crate_test
+                ports: ['${{ matrix.port || 5432 }}:${{ matrix.port || 5432 }}']
+                options: >-
+                    --health-cmd "${{ matrix.health }}" --health-interval 5s
+                    --health-timeout 5s --health-retries 30
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
+            # Tests write in transactions that they roll back. When autovacuum clears those rows while
+            # a test runs, it records the tables as empty, and PostgreSQL then plans joins over the
+            # running test's rows as nested scans, which can take longer than a request may.
+            - name: Turn off autovacuum in the test database
+              if: matrix.database == 'postgresql'
+              run: docker exec "$CONTAINER" psql -U postgres -c 'ALTER SYSTEM SET autovacuum = off' -c 'SELECT pg_reload_conf()'
+              env:
+                  CONTAINER: ${{ job.services.database.id }}
             - name: Rust toolchain (exact version, via the runner's rustup)
               run: |
                   rustup toolchain install "$RUST_VERSION" --profile minimal
@@ -86,12 +149,16 @@ jobs:
               run: cargo install --locked --version "$CARGO_MUTANTS_VERSION" cargo-mutants
               env:
                   CARGO_MUTANTS_VERSION: ${{ inputs.cargo-mutants-version }}
-            - run: cargo mutants --no-shuffle -j "$JOBS" --shard "$SHARD/$SHARDS" --sharding round-robin
+            - name: Mutants on ${{ matrix.database }}
+              run: |
+                  [ -n "$DATABASE_URL" ] || unset DATABASE_URL
+                  cargo mutants --no-shuffle -j "$JOBS" --shard "$SHARD/$SHARDS" --sharding round-robin
               env:
+                  DATABASE_URL: ${{ matrix.url }}
                   # Each mutant changes one function, so an incremental build redoes only a little
                   # of the work of the build before it.
                   CARGO_INCREMENTAL: 1
-                  JOBS: ${{ inputs.jobs }}
+                  JOBS: ${{ matrix.url && 1 || inputs.jobs }}
                   SHARD: ${{ matrix.shard }}
                   SHARDS: ${{ inputs.shards }}
             - name: Show what survived
