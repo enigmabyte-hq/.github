@@ -37,7 +37,7 @@ on:
                 type: number
                 default: 2
             shards:
-                description: Runners to split the mutants across, each testing every Nth one.
+                description: Runners to split the mutants across, each testing every Nth one, so slow files spread out.
                 required: false
                 type: number
                 default: 1
@@ -47,7 +47,6 @@ permissions:
 
 env:
     CARGO_TERM_COLOR: always
-    CARGO_INCREMENTAL: 0
     # Each parallel build keeps its own target directory. Without debug info they are much smaller
     # and link faster, and the tests behave the same.
     CARGO_PROFILE_DEV_DEBUG: 0
@@ -87,8 +86,11 @@ jobs:
               run: cargo install --locked --version "$CARGO_MUTANTS_VERSION" cargo-mutants
               env:
                   CARGO_MUTANTS_VERSION: ${{ inputs.cargo-mutants-version }}
-            - run: cargo mutants --no-shuffle -j "$JOBS" --shard "$SHARD/$SHARDS"
+            - run: cargo mutants --no-shuffle -j "$JOBS" --shard "$SHARD/$SHARDS" --sharding round-robin
               env:
+                  # Each mutant changes one function, so an incremental build redoes only a little
+                  # of the work of the build before it.
+                  CARGO_INCREMENTAL: 1
                   JOBS: ${{ inputs.jobs }}
                   SHARD: ${{ matrix.shard }}
                   SHARDS: ${{ inputs.shards }}
