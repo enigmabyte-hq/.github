@@ -81,19 +81,22 @@ jobs:
                               image: "postgres:19-trixie@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e",
                               port: 5432,
                               health: "pg_isready -U postgres",
-                              url: "postgres://postgres:password@127.0.0.1:5432/crate_test"
+                              scheme: "postgres",
+                              user: "postgres"
                           },
                           mysql: {
                               image: "mysql:9.7@sha256:b0007ee20ed1ad58819dda860ec0c5959bb649f2bcfaf5f772ba568a7b950afb",
                               port: 3306,
                               health: "mysqladmin ping -h 127.0.0.1 -ppassword",
-                              url: "mysql://root:password@127.0.0.1:3306/crate_test"
+                              scheme: "mysql",
+                              user: "root"
                           },
                           mariadb: {
                               image: "mariadb:12.3@sha256:627879448e584e4483ca080e2278c504e222324a745185b4e313a4e9a5ae3bba",
                               port: 3306,
                               health: "healthcheck.sh --connect --innodb_initialized",
-                              url: "mariadb://root:password@127.0.0.1:3306/crate_test"
+                              scheme: "mariadb",
+                              user: "root"
                           }
                       } as $services
                       | {include: [$databases[] as $database | range($shards) as $shard
@@ -154,11 +157,12 @@ jobs:
                   [ -n "$DATABASE_URL" ] || unset DATABASE_URL
                   cargo mutants --no-shuffle -j "$JOBS" --shard "$SHARD/$SHARDS" --sharding round-robin
               env:
-                  DATABASE_URL: ${{ matrix.url }}
+                  # Built here: the runner drops a job output that holds a URL with a password.
+                  DATABASE_URL: ${{ matrix.scheme && format('{0}://{1}:password@127.0.0.1:{2}/crate_test', matrix.scheme, matrix.user, matrix.port) || '' }}
                   # Each mutant changes one function, so an incremental build redoes only a little
                   # of the work of the build before it.
                   CARGO_INCREMENTAL: 1
-                  JOBS: ${{ matrix.url && 1 || inputs.jobs }}
+                  JOBS: ${{ matrix.scheme && 1 || inputs.jobs }}
                   SHARD: ${{ matrix.shard }}
                   SHARDS: ${{ inputs.shards }}
             - name: Show what survived
