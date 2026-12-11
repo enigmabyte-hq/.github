@@ -16,6 +16,21 @@
 #                 shards: 4 # optional: split a slow run across runners
 #                 databases: '["postgresql"]' # optional: every database by default
 #
+# With `changed-only: true`, called from a workflow that runs on `pull_request`, it tests only the
+# mutants in the lines the pull request changes, and splits them across up to `shards` runners per
+# database, one for each `mutants-per-shard` of them. A pull request that changes no Rust code
+# runs none:
+#
+#     on:
+#         pull_request:
+#     jobs:
+#         mutants:
+#             uses: enigmabyte-hq/.github/.github/workflows/rust-crate-mutants.yml@<sha> # main
+#             with:
+#                 rust-version: '1.100.1'
+#                 changed-only: true
+#                 shards: 4
+#
 # Each database gets its own set of shards, since a mutant can survive on one database and not on
 # another. It installs a third-party tool, so keep it out of release workflows; a release can check
 # that a run of the crate's mutants.yml passed on the commit being released.
@@ -48,6 +63,16 @@ on:
                 required: false
                 type: number
                 default: 1
+            changed-only:
+                description: Test only the mutants in the lines a pull request changes. Needs a pull_request trigger.
+                required: false
+                type: boolean
+                default: false
+            mutants-per-shard:
+                description: With changed-only, how many mutants each runner takes before another is added, up to shards.
+                required: false
+                type: number
+                default: 20
             timeout-minutes:
                 description: Time limit for each shard.
                 required: false
@@ -68,12 +93,46 @@ env:
 jobs:
     shards:
         runs-on: ubuntu-26.04
-        timeout-minutes: 5
+        timeout-minutes: 20
         outputs:
             matrix: ${{ steps.matrix.outputs.matrix }}
+            shards: ${{ steps.matrix.outputs.shards }}
         steps:
+            # The pull request's merge commit, whose first parent is the base branch it merges into.
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              if: inputs.changed-only
+              with:
+                  persist-credentials: false
+                  fetch-depth: 2
+            - name: Rust toolchain (exact version, via the runner's rustup)
+              if: inputs.changed-only
+              run: |
+                  rustup toolchain install "$RUST_VERSION" --profile minimal
+                  rustup default "$RUST_VERSION"
+              env:
+                  RUST_VERSION: ${{ inputs.rust-version }}
+            - name: cargo-mutants (exact version, built from its own lockfile)
+              if: inputs.changed-only
+              run: cargo install --locked --version "$CARGO_MUTANTS_VERSION" cargo-mutants
+              env:
+                  CARGO_MUTANTS_VERSION: ${{ inputs.cargo-mutants-version }}
+            - name: Count the mutants in the changed lines
+              id: count
+              if: inputs.changed-only
+              run: |
+                  git diff HEAD^1 HEAD > "$RUNNER_TEMP/changes.diff"
+                  count=$(cargo mutants --list --in-diff "$RUNNER_TEMP/changes.diff" | wc -l)
+                  echo "$count mutants in the changed lines"
+                  echo "shards=$(( count == 0 ? 0 : (count + PER_SHARD - 1) / PER_SHARD < MOST ? (count + PER_SHARD - 1) / PER_SHARD : MOST ))" >> "$GITHUB_OUTPUT"
+              env:
+                  PER_SHARD: ${{ inputs.mutants-per-shard }}
+                  MOST: ${{ inputs.shards }}
             - id: matrix
               run: |
+                  [ "$CHANGED_ONLY" != true ] || SHARDS=$CHANGED_SHARDS
+                  echo "shards=$SHARDS" >> "$GITHUB_OUTPUT"
+                  # A matrix can't be empty, even for a job that is skipped.
+                  [ "$SHARDS" != 0 ] || { echo 'matrix={"include":[{"database":"none","shard":0}]}' >> "$GITHUB_OUTPUT"; exit 0; }
                   matrix=$(jq -nc --argjson databases "$DATABASES" --argjson shards "$SHARDS" '
                       {
                           sqlite: {},
@@ -106,9 +165,12 @@ jobs:
               env:
                   DATABASES: ${{ inputs.databases }}
                   SHARDS: ${{ inputs.shards }}
+                  CHANGED_ONLY: ${{ inputs.changed-only }}
+                  CHANGED_SHARDS: ${{ steps.count.outputs.shards }}
 
     mutants:
         needs: shards
+        if: needs.shards.outputs.shards != '0'
         name: mutants (${{ matrix.database }}, shard ${{ matrix.shard }})
         runs-on: ubuntu-26.04
         timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -134,6 +196,7 @@ jobs:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
+                  fetch-depth: ${{ inputs.changed-only && 2 || 1 }}
             # Tests write in transactions that they roll back. When autovacuum clears those rows while
             # a test runs, it records the tables as empty, and PostgreSQL then plans joins over the
             # running test's rows as nested scans, which can take longer than a request may.
@@ -155,7 +218,11 @@ jobs:
             - name: Mutants on ${{ matrix.database }}
               run: |
                   [ -n "$DATABASE_URL" ] || unset DATABASE_URL
-                  cargo mutants --no-shuffle -j "$JOBS" --shard "$SHARD/$SHARDS" --sharding round-robin
+                  if [ "$CHANGED_ONLY" = true ]; then
+                      git diff HEAD^1 HEAD > "$RUNNER_TEMP/changes.diff"
+                      set -- --in-diff "$RUNNER_TEMP/changes.diff"
+                  fi
+                  cargo mutants --no-shuffle -j "$JOBS" --shard "$SHARD/$SHARDS" --sharding round-robin "$@"
               env:
                   # Built here: the runner drops a job output that holds a URL with a password.
                   DATABASE_URL: ${{ matrix.scheme && format('{0}://{1}:password@127.0.0.1:{2}/crate_test', matrix.scheme, matrix.user, matrix.port) || '' }}
@@ -164,7 +231,8 @@ jobs:
                   CARGO_INCREMENTAL: 1
                   JOBS: ${{ matrix.scheme && 1 || inputs.jobs }}
                   SHARD: ${{ matrix.shard }}
-                  SHARDS: ${{ inputs.shards }}
+                  SHARDS: ${{ needs.shards.outputs.shards }}
+                  CHANGED_ONLY: ${{ inputs.changed-only }}
             - name: Show what survived
               if: failure()
               run: cat mutants.out/missed.txt mutants.out/timeout.txt
