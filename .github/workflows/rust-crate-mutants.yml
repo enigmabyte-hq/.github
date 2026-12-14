@@ -31,6 +31,10 @@
 #                 changed-only: true
 #                 shards: 4
 #
+# With `since` set to a tag, such as the last release, it tests only the mutants in the lines changed
+# since that tag, split the same way. A crate's release can then need a full run only for a breaking
+# version and a run since the last release otherwise.
+#
 # Each database gets its own set of shards, since a mutant can survive on one database and not on
 # another. It installs a third-party tool, so keep it out of release workflows; a release can check
 # that a run of the crate's mutants.yml passed on the commit being released.
@@ -68,8 +72,13 @@ on:
                 required: false
                 type: boolean
                 default: false
+            since:
+                description: Test only the mutants in the lines changed since this tag or commit, such as the last release. Empty tests them all.
+                required: false
+                type: string
+                default: ''
             mutants-per-shard:
-                description: With changed-only, how many mutants each runner takes before another is added, up to shards.
+                description: With changed-only or since, how many mutants each runner takes before another is added, up to shards.
                 required: false
                 type: number
                 default: 20
@@ -98,38 +107,40 @@ jobs:
             matrix: ${{ steps.matrix.outputs.matrix }}
             shards: ${{ steps.matrix.outputs.shards }}
         steps:
-            # The pull request's merge commit, whose first parent is the base branch it merges into.
+            # For changed-only, the pull request's merge commit, whose first parent is the base branch
+            # it merges into. For since, the whole history, so the tag is there to compare with.
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              if: inputs.changed-only
+              if: inputs.changed-only || inputs.since != ''
               with:
                   persist-credentials: false
-                  fetch-depth: 2
+                  fetch-depth: ${{ inputs.since != '' && '0' || '2' }}
             - name: Rust toolchain (exact version, via the runner's rustup)
-              if: inputs.changed-only
+              if: inputs.changed-only || inputs.since != ''
               run: |
                   rustup toolchain install "$RUST_VERSION" --profile minimal
                   rustup default "$RUST_VERSION"
               env:
                   RUST_VERSION: ${{ inputs.rust-version }}
             - name: cargo-mutants (exact version, built from its own lockfile)
-              if: inputs.changed-only
+              if: inputs.changed-only || inputs.since != ''
               run: cargo install --locked --version "$CARGO_MUTANTS_VERSION" cargo-mutants
               env:
                   CARGO_MUTANTS_VERSION: ${{ inputs.cargo-mutants-version }}
             - name: Count the mutants in the changed lines
               id: count
-              if: inputs.changed-only
+              if: inputs.changed-only || inputs.since != ''
               run: |
-                  git diff HEAD^1 HEAD > "$RUNNER_TEMP/changes.diff"
+                  git diff "${SINCE:-HEAD^1}" HEAD > "$RUNNER_TEMP/changes.diff"
                   count=$(cargo mutants --list --in-diff "$RUNNER_TEMP/changes.diff" | wc -l)
                   echo "$count mutants in the changed lines"
                   echo "shards=$(( count == 0 ? 0 : (count + PER_SHARD - 1) / PER_SHARD < MOST ? (count + PER_SHARD - 1) / PER_SHARD : MOST ))" >> "$GITHUB_OUTPUT"
               env:
+                  SINCE: ${{ inputs.since }}
                   PER_SHARD: ${{ inputs.mutants-per-shard }}
                   MOST: ${{ inputs.shards }}
             - id: matrix
               run: |
-                  [ "$CHANGED_ONLY" != true ] || SHARDS=$CHANGED_SHARDS
+                  [ "$CHANGED_ONLY" != true ] && [ -z "$SINCE" ] || SHARDS=$CHANGED_SHARDS
                   echo "shards=$SHARDS" >> "$GITHUB_OUTPUT"
                   # A matrix can't be empty, even for a job that is skipped.
                   [ "$SHARDS" != 0 ] || { echo 'matrix={"include":[{"database":"none","shard":0}]}' >> "$GITHUB_OUTPUT"; exit 0; }
@@ -166,6 +177,7 @@ jobs:
                   DATABASES: ${{ inputs.databases }}
                   SHARDS: ${{ inputs.shards }}
                   CHANGED_ONLY: ${{ inputs.changed-only }}
+                  SINCE: ${{ inputs.since }}
                   CHANGED_SHARDS: ${{ steps.count.outputs.shards }}
 
     mutants:
@@ -196,7 +208,7 @@ jobs:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
-                  fetch-depth: ${{ inputs.changed-only && 2 || 1 }}
+                  fetch-depth: ${{ inputs.since != '' && '0' || inputs.changed-only && '2' || '1' }}
             # Tests write in transactions that they roll back. When autovacuum clears those rows while
             # a test runs, it records the tables as empty, and PostgreSQL then plans joins over the
             # running test's rows as nested scans, which can take longer than a request may.
@@ -218,8 +230,8 @@ jobs:
             - name: Mutants on ${{ matrix.database }}
               run: |
                   [ -n "$DATABASE_URL" ] || unset DATABASE_URL
-                  if [ "$CHANGED_ONLY" = true ]; then
-                      git diff HEAD^1 HEAD > "$RUNNER_TEMP/changes.diff"
+                  if [ "$CHANGED_ONLY" = true ] || [ -n "$SINCE" ]; then
+                      git diff "${SINCE:-HEAD^1}" HEAD > "$RUNNER_TEMP/changes.diff"
                       set -- --in-diff "$RUNNER_TEMP/changes.diff"
                   fi
                   cargo mutants --no-shuffle -j "$JOBS" --shard "$SHARD/$SHARDS" --sharding round-robin "$@"
@@ -233,6 +245,7 @@ jobs:
                   SHARD: ${{ matrix.shard }}
                   SHARDS: ${{ needs.shards.outputs.shards }}
                   CHANGED_ONLY: ${{ inputs.changed-only }}
+                  SINCE: ${{ inputs.since }}
             - name: Show what survived
               if: failure()
               run: cat mutants.out/missed.txt mutants.out/timeout.txt
