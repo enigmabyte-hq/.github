@@ -35,6 +35,20 @@
 # since that tag, split the same way. A crate's release can then need a full run only for a breaking
 # version and a run since the last release otherwise.
 #
+# With `test-groups` set to a TOML file in the crate, each group of source files' mutants runs only
+# the tests the file names for it, and a mutant they miss runs again against every test before it
+# counts as missed, so the results are those of a run of every test. The run's summary lists the
+# mutants that only the second run caught, so their tests can be added to the group. Files no
+# group names run every test. The mutants are built in the checkout itself, one at a time
+# (`jobs` doesn't apply), so every group reuses one incremental build:
+#
+#     test-args = ["--lib", "--test", "suite"] # cargo test arguments every group shares
+#
+#     [[group]]
+#     name = "oauth"
+#     files = ["src/actions/oauth.rs", "src/http/handlers/oauth_*.rs"] # cargo mutants --file globs
+#     tests = ["oauth"] # cargo test name filters
+#
 # Each database gets its own set of shards, since a mutant can survive on one database and not on
 # another. It installs a third-party tool, so keep it out of release workflows; a release can check
 # that a run of the crate's mutants.yml passed on the commit being released.
@@ -82,6 +96,11 @@ on:
                 required: false
                 type: number
                 default: 20
+            test-groups:
+                description: A TOML file in the crate that names which tests each source file's mutants run. Empty runs every test for every mutant.
+                required: false
+                type: string
+                default: ''
             timeout-minutes:
                 description: Time limit for each shard.
                 required: false
@@ -234,7 +253,101 @@ jobs:
                       git diff "${SINCE:-HEAD^1}" HEAD > "$RUNNER_TEMP/changes.diff"
                       set -- --in-diff "$RUNNER_TEMP/changes.diff"
                   fi
-                  cargo mutants --no-shuffle -j "$JOBS" --shard "$SHARD/$SHARDS" --sharding round-robin "$@"
+                  if [ -z "$TEST_GROUPS" ]; then
+                      cargo mutants --no-shuffle -j "$JOBS" --shard "$SHARD/$SHARDS" --sharding round-robin "$@"
+                      exit
+                  fi
+                  python3 - "$@" <<'EOF'
+                  import os, re, subprocess, sys, tomllib
+
+                  groups_file = os.environ["TEST_GROUPS"]
+                  with open(groups_file, "rb") as f:
+                      config = tomllib.load(f)
+
+                  base_args = config.get("test-args", [])
+                  shard = os.environ["SHARD"]
+                  shards = os.environ["SHARDS"]
+                  diff = sys.argv[1:]  # --in-diff FILE, or nothing
+                  summary = open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a")
+
+                  groups = config["group"]
+                  mapped = [glob for group in groups for glob in group["files"]]
+                  groups.append({"name": "everything else", "files": [], "rest": True})
+
+
+                  def files(group):
+                      if group.get("rest"):
+                          return [arg for glob in mapped for arg in ("--exclude", glob)]
+                      return [arg for glob in group["files"] for arg in ("--file", glob)]
+
+
+                  def test_args(group):
+                      if group.get("rest"):
+                          return []
+                      return ["--", *base_args, "--", *group["tests"]]
+
+
+                  def listed(lines):
+                      return [line for line in lines.splitlines() if line.strip()]
+
+
+                  def read(path):
+                      try:
+                          with open(path) as f:
+                              return listed(f.read())
+                      except FileNotFoundError:
+                          return []
+
+
+                  sharding = ["--shard", f"{shard}/{shards}", "--sharding", "round-robin"]
+                  survivors = {}
+
+                  for group in groups:
+                      name = group["name"]
+                      selection = [*files(group), *sharding, *diff]
+                      count = len(listed(subprocess.run(
+                          ["cargo", "mutants", "--list", *selection],
+                          check=True, capture_output=True, text=True,
+                      ).stdout))
+                      print(f"::group::{name}: {count} mutants", flush=True)
+                      if count:
+                          out = f"mutants.groups/{re.sub(r'[^a-z0-9]+', '-', name.lower())}"
+                          os.makedirs(out, exist_ok=True)
+                          code = subprocess.run([
+                              "cargo", "mutants", "--no-shuffle", "--in-place", "--output", out, *selection, *test_args(group),
+                          ]).returncode
+                          # 2 is a missed mutant and 3 a timeout, which the whole suite decides on below.
+                          if code not in (0, 2, 3):
+                              print(f"::error::cargo mutants exited with {code} on the {name} group")
+                              sys.exit(code)
+                          for kind in ("missed", "timeout"):
+                              for mutant in read(f"{out}/mutants.out/{kind}.txt"):
+                                  survivors[mutant] = name
+                      print("::endgroup::", flush=True)
+
+                  if not survivors:
+                      print("Every mutant was caught by its group's tests.")
+                      sys.exit(0)
+
+                  print(f"{len(survivors)} mutants survived their group's tests; testing them against every test.", flush=True)
+                  pattern = "^(" + "|".join(re.escape(mutant) for mutant in survivors) + ")$"
+                  # --re doesn't filter the mutants that delete a struct field, so --file keeps those it lets
+                  # through to the survivors' own files.
+                  survivor_files = sorted({mutant.split(":")[0] for mutant in survivors})
+                  code = subprocess.run([
+                      "cargo", "mutants", "--no-shuffle", "--in-place", "--re", pattern,
+                      *[arg for path in survivor_files for arg in ("--file", path)],
+                  ]).returncode
+
+                  still = set(read("mutants.out/missed.txt")) | set(read("mutants.out/timeout.txt"))
+                  caught = sorted(mutant for mutant in survivors if mutant not in still)
+                  if caught:
+                      summary.write("### Caught only by tests outside their group\n\n")
+                      summary.write("Add these tests to the group in the test groups file to skip the second run:\n\n")
+                      for mutant in caught:
+                          summary.write(f"- `{mutant}` ({survivors[mutant]})\n")
+                  sys.exit(code)
+                  EOF
               env:
                   # Built here: the runner drops a job output that holds a URL with a password.
                   DATABASE_URL: ${{ matrix.scheme && format('{0}://{1}:password@127.0.0.1:{2}/crate_test', matrix.scheme, matrix.user, matrix.port) || '' }}
@@ -246,6 +359,7 @@ jobs:
                   SHARDS: ${{ needs.shards.outputs.shards }}
                   CHANGED_ONLY: ${{ inputs.changed-only }}
                   SINCE: ${{ inputs.since }}
+                  TEST_GROUPS: ${{ inputs.test-groups }}
             - name: Show what survived
               if: failure()
               run: cat mutants.out/missed.txt mutants.out/timeout.txt
