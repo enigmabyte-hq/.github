@@ -1,6 +1,9 @@
-# Keeps the pinned action commits in the shared workflows current, through pull requests.
+# Keeps the pinned action commits in the shared workflows current, in one pull request a day.
 version: 2
 updates:
     - package-ecosystem: github-actions
       directory: /
-      schedule: { interval: weekly }
+      schedule: { interval: daily }
+      cooldown: { default-days: 7 }
+      groups:
+          actions: { patterns: ['*'] }
